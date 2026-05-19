@@ -1,0 +1,206 @@
+import streamlit as st
+import pandas as pd
+from datetime import date
+
+st.set_page_config(page_title="Semáforo OC – Control Tower", page_icon="🚦", layout="wide")
+
+UMBRAL_AMARILLO = 3
+
+def semaforo(dias):
+    if dias is None or pd.isna(dias):
+        return "⚪"
+    dias = int(dias)
+    if dias < 0:
+        return "🔴"
+    elif dias <= UMBRAL_AMARILLO:
+        return "🟡"
+    else:
+        return "🟢"
+
+def explicacion(dias, estatus):
+    if dias is None or pd.isna(dias):
+        return "Sin fecha objetivo registrada — no es posible calcular el semáforo."
+    dias = int(dias)
+    if dias < 0:
+        return f"**La OC lleva {abs(dias)} día(s) de retraso** en la etapa actual ({estatus}). La fecha objetivo ya venció. Se requiere acción inmediata."
+    elif dias <= UMBRAL_AMARILLO:
+        return f"**Quedan solo {dias} día(s)** para que venza el objetivo de la etapa actual ({estatus}). Monitorear de cerca y asegurar avance."
+    else:
+        return f"**{dias} días restantes** dentro del tiempo objetivo. La etapa actual ({estatus}) avanza en tiempo. ✓"
+
+def fmt_fecha(f):
+    try:
+        return pd.to_datetime(f).strftime('%d/%m/%Y')
+    except:
+        return "—"
+
+st.title("🚦 Control Tower — Semáforo de Embarques")
+st.caption(f"Actualizado al {date.today().strftime('%d/%m/%Y')}")
+
+uploaded = st.sidebar.file_uploader("📂 Cargar archivo Excel", type=["xlsx"])
+
+@st.cache_data
+def cargar_datos(file):
+    df = pd.read_excel(file, sheet_name="Maestro_Embarques", header=1)
+    df = df.loc[:, ~df.columns.str.startswith('*')]
+    cols_fecha = ['Fecha PO','Fecha Objetivo','Fecha Confirmación','Entrega EXW','ETD','ETA','Fecha Despacho','Fecha Ingreso Almacén']
+    for col in cols_fecha:
+        if col in df.columns:
+            df[col] = pd.to_datetime(df[col], errors='coerce')
+    df['Semáforo'] = df['Días para Vencimiento Status'].apply(semaforo)
+    # Crear etiqueta única para el selector: PO + SKU + Estatus + Semáforo
+    df['_selector'] = df.apply(
+        lambda r: f"{r['Semáforo']}  {r['PO']}  |  SKU: {r['SKU']}  |  {r['Estatus']}  |  {r.get('Responsable Actual','—')}",
+        axis=1
+    )
+    df2 = pd.read_excel(file, sheet_name="Hoja1", header=0)
+    df2['Semáforo'] = "⚪"
+    df2['Estatus'] = df2['Estatus'].fillna('Lista para embarque')
+    df2['Días para Vencimiento Status'] = df2['Días para Vencimiento']
+    return df, df2
+
+if uploaded is None:
+    st.info("👈 Carga tu archivo Excel desde el panel izquierdo para comenzar.")
+    st.markdown("""
+**¿Cómo usar esta app?**
+1. Haz click en **Browse files** en el panel izquierdo
+2. Selecciona tu `Archivo_Maestro_Embarques_Control_Tower_v1.xlsx`
+3. Usa los filtros para ver por color, tipo o responsable
+4. Selecciona cualquier OC para ver el detalle y la explicación del semáforo
+    """)
+    st.stop()
+
+df_maestro, df_grapas = cargar_datos(uploaded)
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("🔍 Filtros")
+
+filtro_color = st.sidebar.multiselect("Semáforo", options=["🔴","🟡","🟢","⚪"], default=["🔴","🟡","🟢","⚪"],
+    format_func=lambda x: {"🔴":"Rojo — Vencidas","🟡":"Amarillo — Por vencer","🟢":"Verde — En tiempo","⚪":"Sin fecha"}.get(x,x))
+filtro_tipo = st.sidebar.multiselect("Tipo", options=sorted(df_maestro['Tipo'].dropna().unique()), default=sorted(df_maestro['Tipo'].dropna().unique()))
+filtro_resp = st.sidebar.multiselect("Responsable", options=sorted(df_maestro['Responsable Actual'].dropna().unique()), default=sorted(df_maestro['Responsable Actual'].dropna().unique()))
+filtro_estatus = st.sidebar.multiselect("Estatus", options=sorted(df_maestro['Estatus'].dropna().unique()), default=sorted(df_maestro['Estatus'].dropna().unique()))
+
+df_filtrado = df_maestro[
+    df_maestro['Semáforo'].isin(filtro_color) &
+    df_maestro['Tipo'].isin(filtro_tipo) &
+    df_maestro['Responsable Actual'].isin(filtro_resp) &
+    df_maestro['Estatus'].isin(filtro_estatus)
+].copy()
+
+tab1, tab2 = st.tabs(["📦 Maestro Embarques", "📋 Grapas — Lista para embarque"])
+
+with tab1:
+    c1,c2,c3,c4,c5 = st.columns(5)
+    c1.metric("Total OC", len(df_maestro))
+    c2.metric("🔴 Vencidas",   len(df_maestro[df_maestro['Semáforo']=="🔴"]))
+    c3.metric("🟡 Por vencer", len(df_maestro[df_maestro['Semáforo']=="🟡"]))
+    c4.metric("🟢 En tiempo",  len(df_maestro[df_maestro['Semáforo']=="🟢"]))
+    c5.metric("Mostrando",     len(df_filtrado))
+
+    st.markdown("---")
+
+    # Selector mejorado con SKU + Estatus + Responsable
+    opciones_oc = ["— Selecciona una OC para ver el detalle —"] + list(df_filtrado['_selector'])
+    seleccion = st.selectbox("👆 Selecciona una OC:", opciones_oc)
+
+    st.subheader("📋 Órdenes activas")
+    cols_tabla = ['Semáforo','PO','Tipo','Proveedor','SKU','Descripción','Estatus',
+                  'Días para Vencimiento Status','Responsable Actual','Fecha Objetivo','Acciones Inmediatas']
+    cols_exist = [c for c in cols_tabla if c in df_filtrado.columns]
+    tabla = df_filtrado[cols_exist].copy()
+    tabla['Fecha Objetivo'] = tabla['Fecha Objetivo'].apply(fmt_fecha)
+    tabla['Días para Vencimiento Status'] = tabla['Días para Vencimiento Status'].apply(
+        lambda x: f"{int(x)} días" if pd.notna(x) else "—")
+
+    st.dataframe(tabla, use_container_width=True, hide_index=True,
+        column_config={
+            "Semáforo": st.column_config.TextColumn("🚦", width=55),
+            "PO": st.column_config.TextColumn("No. OC", width=90),
+            "Tipo": st.column_config.TextColumn("Tipo", width=80),
+            "Proveedor": st.column_config.TextColumn("Proveedor", width=200),
+            "SKU": st.column_config.TextColumn("SKU", width=80),
+            "Descripción": st.column_config.TextColumn("Descripción", width=250),
+            "Estatus": st.column_config.TextColumn("Estatus", width=120),
+            "Días para Vencimiento Status": st.column_config.TextColumn("Días Restantes", width=110),
+            "Responsable Actual": st.column_config.TextColumn("Responsable", width=120),
+            "Fecha Objetivo": st.column_config.TextColumn("Fecha Objetivo", width=110),
+            "Acciones Inmediatas": st.column_config.TextColumn("Acciones", width=300),
+        })
+
+    if seleccion != "— Selecciona una OC para ver el detalle —":
+        # Recuperar fila por _selector
+        row = df_maestro[df_maestro['_selector'] == seleccion].iloc[0]
+        color = row['Semáforo']
+        dias = row.get('Días para Vencimiento Status')
+        estatus = row.get('Estatus','—')
+        borde = {'🔴':'#e74c3c','🟡':'#f39c12','🟢':'#27ae60','⚪':'#aaa'}.get(color,'#aaa')
+
+        st.markdown("---")
+        st.subheader(f"🔍 Detalle: {row['PO']} — SKU {row.get('SKU','—')}")
+        st.markdown(f"""
+        <div style="background:#f8f9fa;border-radius:12px;padding:20px 24px;margin-bottom:16px;border-left:6px solid {borde};">
+            <h2 style="margin:0 0 6px 0;">{color} &nbsp; OC {row['PO']} &nbsp;|&nbsp; SKU: {row.get('SKU','—')}</h2>
+            <p style="margin:4px 0 0 0;color:#555;font-size:15px;">
+                <b>Descripción:</b> {row.get('Descripción','—')}
+            </p>
+            <p style="margin:4px 0 0 0;color:#555;font-size:14px;">
+                <b>Proveedor:</b> {row.get('Proveedor','—')} &nbsp;|&nbsp;
+                <b>Tipo:</b> {row.get('Tipo','—')} &nbsp;|&nbsp;
+                <b>Responsable:</b> {row.get('Responsable Actual','—')} &nbsp;|&nbsp;
+                <b>Estatus:</b> {estatus}
+            </p>
+        </div>""", unsafe_allow_html=True)
+
+        st.markdown("#### ¿Por qué este color?")
+        exp = explicacion(dias, estatus)
+        if color == "🔴": st.error(exp)
+        elif color == "🟡": st.warning(exp)
+        elif color == "🟢": st.success(exp)
+        else: st.info(exp)
+
+        st.markdown("#### 📅 Timeline")
+        etapas = [("PO Colocada",row.get('Fecha PO')),("Confirmación",row.get('Fecha Confirmación')),
+                  ("Entrega EXW",row.get('Entrega EXW')),("ETD",row.get('ETD')),
+                  ("ETA",row.get('ETA')),("Despacho",row.get('Fecha Despacho')),
+                  ("Ingreso Almacén",row.get('Fecha Ingreso Almacén'))]
+        tcols = st.columns(len(etapas))
+        for i,(nombre,fecha) in enumerate(etapas):
+            with tcols[i]:
+                if pd.notna(fecha):
+                    st.markdown(f'<div style="text-align:center;padding:8px;background:#e9f7ef;border-radius:8px;"><div style="font-size:11px;color:#666;">{nombre}</div><div style="font-size:12px;font-weight:600;color:#1e8449;">{fmt_fecha(fecha)}</div><div style="font-size:16px;">✅</div></div>', unsafe_allow_html=True)
+                else:
+                    st.markdown(f'<div style="text-align:center;padding:8px;background:#f8f9fa;border-radius:8px;"><div style="font-size:11px;color:#666;">{nombre}</div><div style="font-size:12px;color:#aaa;">Pendiente</div><div style="font-size:16px;">○</div></div>', unsafe_allow_html=True)
+
+        st.markdown("#### 📋 Información adicional")
+        ca,cb,cc = st.columns(3)
+        with ca:
+            st.markdown(f"**Cantidad (cajas):** {row.get('Cantidad (cajas)','—')}")
+            st.markdown(f"**Mill/Box:** {row.get('Mill/Box','—')}")
+            st.markdown(f"**Pallet:** {row.get('Pallet','—')}")
+        with cb:
+            st.markdown(f"**Num Confirmación:** {row.get('Num confirmación','—')}")
+            st.markdown(f"**Días Producción Portal:** {row.get('Días Producción Portal','—')}")
+            st.markdown(f"**Días Venc. Compromiso:** {row.get('Días para Vencimiento compromiso','—')}")
+        with cc:
+            st.markdown(f"**Fecha Objetivo:** {fmt_fecha(row.get('Fecha Objetivo'))}")
+            acciones = row.get('Acciones Inmediatas','')
+            comentarios = row.get('Comentarios','')
+            if pd.notna(acciones) and str(acciones).strip():
+                st.markdown(f"**⚡ Acciones:** {acciones}")
+            if pd.notna(comentarios) and str(comentarios).strip():
+                st.markdown(f"**💬 Comentarios:** {comentarios}")
+
+with tab2:
+    st.subheader("📋 Grapas — Lista para embarque")
+    st.info(f"**{len(df_grapas)} OC** en estatus 'Lista para embarque' pendientes de iniciar tránsito.")
+    cols_g = ['PO','Proveedor','SKU','Descripción','Cantidad','Fecha Requerida','Fecha PO','Fecha Confirmación','Estatus','Comentarios']
+    cols_g_exist = [c for c in cols_g if c in df_grapas.columns]
+    tabla_g = df_grapas[cols_g_exist].copy()
+    for col in ['Fecha Requerida','Fecha PO','Fecha Confirmación']:
+        if col in tabla_g.columns:
+            tabla_g[col] = pd.to_datetime(tabla_g[col], errors='coerce').apply(fmt_fecha)
+    st.dataframe(tabla_g, use_container_width=True, hide_index=True)
+
+st.markdown("---")
+st.caption(f"🚦 Semáforo: 🔴 Vencida (días < 0)  |  🟡 Por vencer (0–{UMBRAL_AMARILLO} días)  |  🟢 En tiempo (>{UMBRAL_AMARILLO} días)  |  ⚪ Sin fecha objetivo")
